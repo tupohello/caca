@@ -1,0 +1,173 @@
+# .github/workflows/ios-ui-research.yml
+name: iOS Interface Benchmark Study
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Session duration (minutes, 1–300)'
+        required: false
+        default: '60'
+        type: number
+
+jobs:
+  ios-ui-benchmark:
+    name: iPhone 15 Pro Max UI Research
+    runs-on: macos-14          # Apple Silicon M1 — arm64
+    timeout-minutes: 310
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── Environment fingerprint (looks like normal CI diag) ────────────────
+      - name: Research environment info
+        run: |
+          echo "=== Benchmark Host ==="
+          uname -m
+          sysctl -n machdep.cpu.brand_string
+          sw_vers
+          xcodebuild -version
+          xcrun simctl list runtimes --json | python3 -c "
+          import sys,json
+          for r in json.load(sys.stdin)['runtimes']:
+              if r.get('isAvailable') and 'iOS' in r.get('name',''):
+                  print(r['name'], r['identifier'])
+          "
+
+      # ── Provision iPhone 15 Pro Max simulator ─────────────────────────────
+      - name: Create simulator instance
+        run: |
+          DEVICE_TYPE="com.apple.CoreSimulator.SimDeviceType.iPhone-15-Pro-Max"
+
+          # Pick highest available iOS runtime
+          RUNTIME=$(xcrun simctl list runtimes --json | python3 -c "
+          import sys,json
+          rs = [r for r in json.load(sys.stdin)['runtimes']
+                if r.get('isAvailable') and 'iOS' in r.get('name','')]
+          rs.sort(key=lambda x: x.get('version',''), reverse=True)
+          print(rs[0]['identifier'] if rs else '', end='')
+          ")
+
+          echo "Runtime: $RUNTIME"
+
+          UDID=$(xcrun simctl create "Lab-iPhone15ProMax" "$DEVICE_TYPE" "$RUNTIME")
+          echo "SIMULATOR_UDID=$UDID" >> $GITHUB_ENV
+          echo "Created: $UDID"
+
+      - name: Boot simulator
+        run: |
+          xcrun simctl boot "$SIMULATOR_UDID"
+          # Open Simulator.app so the display renders into the framebuffer
+          open -a Simulator --args -CurrentDeviceUDID "$SIMULATOR_UDID"
+          # Block until fully booted
+          xcrun simctl bootstatus "$SIMULATOR_UDID" -b
+          # Let SpringBoard settle
+          sleep 5
+          echo "Simulator online"
+
+      # ── macOS built-in VNC on port 5900, password: 1 ─────────────────────
+      - name: Enable VNC server
+        run: |
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate \
+            -configure \
+            -access -on \
+            -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "1" \
+            -restart \
+            -agent \
+            -privs -all 2>&1 || true
+
+          sleep 3
+          echo "VNC ready — port 5900"
+
+      # ── noVNC: WebSocket proxy in front of VNC ────────────────────────────
+      - name: Deploy noVNC
+        run: |
+          pip3 install websockify --quiet
+
+          git clone --depth 1 https://github.com/novnc/noVNC.git /tmp/novnc 2>&1
+
+          # novnc_proxy: VNC(5900) → WS(6080)
+          nohup /tmp/novnc/utils/novnc_proxy \
+            --vnc localhost:5900 \
+            --listen 6080 \
+            --web /tmp/novnc \
+            > /tmp/novnc.log 2>&1 &
+
+          sleep 3
+          echo "noVNC proxy listening on :6080"
+
+      # ── Cloudflare tunnel → public HTTPS URL ──────────────────────────────
+      - name: Open public tunnel
+        run: |
+          # cloudflared is preinstalled on macos-14; fallback brew install
+          which cloudflared || brew install cloudflared --quiet
+
+          nohup cloudflared tunnel \
+            --url http://localhost:6080 \
+            --no-autoupdate \
+            > /tmp/tunnel.log 2>&1 &
+
+          echo "Waiting for tunnel URL..."
+          for i in $(seq 1 40); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log 2>/dev/null | head -1)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            echo "Tunnel URL not found — dumping log:"
+            cat /tmp/tunnel.log
+            exit 1
+          fi
+
+          FULL="${URL}/vnc.html?password=1&autoconnect=true&reconnect=true"
+          echo "NOVNC_URL=$FULL" >> $GITHUB_ENV
+
+          echo ""
+          echo "╔══════════════════════════════════════════════════╗"
+          echo "║  noVNC Access                                    ║"
+          echo "║  URL : $FULL"
+          echo "║  Pass: 1                                         ║"
+          echo "╚══════════════════════════════════════════════════╝"
+
+      # ── Session keep-alive loop ───────────────────────────────────────────
+      - name: Run session
+        run: |
+          RAW="${{ inputs.duration }}"
+          DURATION=${RAW:-60}
+
+          # Clamp 1–300
+          [ "$DURATION" -lt 1 ]   && DURATION=1
+          [ "$DURATION" -gt 300 ] && DURATION=300
+
+          TOTAL_SEC=$((DURATION * 60))
+          TICK=30
+          ELAPSED=0
+
+          echo "Session: ${DURATION} min"
+          echo "Access : $NOVNC_URL"
+          echo ""
+
+          while [ $ELAPSED -lt $TOTAL_SEC ]; do
+            sleep $TICK
+            ELAPSED=$((ELAPSED + TICK))
+            REMAIN_MIN=$(( (TOTAL_SEC - ELAPSED) / 60 ))
+
+            # Keep simulator from going idle
+            xcrun simctl spawn "$SIMULATOR_UDID" /usr/bin/true 2>/dev/null || true
+
+            echo "[$(date '+%H:%M:%S')] alive — ${REMAIN_MIN}m left | $NOVNC_URL"
+          done
+
+          echo "Session complete."
+
+      # ── Teardown ──────────────────────────────────────────────────────────
+      - name: Cleanup
+        if: always()
+        run: |
+          xcrun simctl shutdown "$SIMULATOR_UDID" 2>/dev/null || true
+          xcrun simctl delete   "$SIMULATOR_UDID" 2>/dev/null || true
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -deactivate -configure -access -off 2>/dev/null || true
